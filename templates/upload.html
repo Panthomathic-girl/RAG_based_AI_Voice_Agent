@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Upload File for RAG Voice Agent</title>
+    <style>
+        body {font-family:Arial;text-align:center;margin-top:80px}
+        input, button {margin:10px;padding:10px;font-size:16px}
+        button {background:#007bff;color:#fff;border:none;border-radius:5px;cursor:pointer}
+        button:hover {background:#0056b3}
+        #status {margin-top:15px;font-weight:bold;color:#d00}
+        #storageGroup {display:none}
+    </style>
+</head>
+<body>
+    <h1>Upload File (Mandatory)</h1>
+    <select id="fileType">
+        <option value="pdf">PDF (Multimodal RAG)</option>
+        <option value="csv">CSV (Tabular RAG)</option>
+    </select><br>
+    <input type="file" id="fileInput"><br>
+    <div id="storageGroup">
+        <label>Store CSV in:</label><br>
+        <select id="storageType">
+            <option value="local">Local CSV</option>
+            <option value="sql">PostgreSQL</option>
+            <option value="nosql">MongoDB NoSQL</option>
+        </select><br>
+    </div>
+    <button onclick="submitFile()">Submit</button>
+    <p id="status"></p>
+
+<script>
+    const BACKEND_URL = 'http://127.0.0.1:8000';
+
+    document.getElementById('fileType').addEventListener('change', (e) => {
+        const isCsv = e.target.value === 'csv';
+        document.getElementById('storageGroup').style.display = isCsv ? 'block' : 'none';
+        document.getElementById('fileInput').accept = isCsv ? '.csv' : '.pdf';
+    });
+
+    async function submitFile() {
+        const fileType = document.getElementById('fileType').value;
+        const file = document.getElementById('fileInput').files[0];
+        if (!file) return alert('Select a file');
+        if (fileType === 'pdf' && !file.name.toLowerCase().endsWith('.pdf')) return alert('Only PDF files');
+        if (fileType === 'csv' && !file.name.toLowerCase().endsWith('.csv')) return alert('Only CSV files');
+
+        const status = document.getElementById('status');
+        status.textContent = 'Uploading...';
+
+        const fd = new FormData();
+        fd.append('file', file);
+
+        let endpoint = '/multimodal_rag/upload';
+        let qs = new URLSearchParams({filename: file.name, file_type: fileType});
+
+        if (fileType === 'csv') {
+            const storage = document.getElementById('storageType').value;
+            if (storage === 'local') {
+                endpoint = '/tabular_rag/upload-csv';
+            } else if (storage === 'sql') {
+                endpoint = '/tabular_rag/upload-sql';
+                fd.append('query', 'SELECT * FROM your_table');  // Adjust query if needed
+            } else if (storage === 'nosql') {
+                endpoint = '/tabular_rag/upload-nosql';
+                fd.append('collection', 'your_collection');  // Adjust collection if needed
+            }
+            qs = new URLSearchParams({source: storage});
+        }
+
+        try {
+            const resp = await fetch(`${BACKEND_URL}${endpoint}`, {method: 'POST', body: fd});
+            if (!resp.ok) throw new Error(await resp.text());
+
+            const data = await resp.json();
+            status.textContent = 'Upload successful – redirecting…';
+
+            let redirectHtml = 'rag_unstructured_multimodal.html';
+            if (fileType === 'csv') {
+                const storage = document.getElementById('storageType').value;
+                redirectHtml = storage === 'local' ? 'csv_file.html' : (storage === 'sql' ? 'sql.html' : 'nosql.html');
+            }
+
+            window.location.href = `${redirectHtml}?${qs}`;
+        } catch (e) {
+            status.textContent = `Error: ${e.message}`;
+            console.error(e);
+        }
+    }
+</script>
+</body>
+</html>
+
+<!-- <!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Upload PDF for RAG Voice Agent</title>
+    <style>
+        body {font-family:Arial;text-align:center;margin-top:80px}
+        input, button {margin:10px;padding:10px;font-size:16px}
+        button {background:#007bff;color:#fff;border:none;border-radius:5px;cursor:pointer}
+        button:hover {background:#0056b3}
+        #status {margin-top:15px;font-weight:bold;color:#d00}
+    </style>
+</head>
+<body>
+    <h1>Upload PDF (Mandatory)</h1>
+    <input type="file" id="fileInput" accept=".pdf"><br>
+    <button onclick="submitPDF()">Submit</button>
+    <p id="status"></p>
+
+<script>
+    // BACKEND URL – CHANGE ONLY THIS LINE IF YOU MOVE PORTS
+    const BACKEND_URL = 'http://127.0.0.1:8000';
+
+    async function submitPDF() {
+        const file = document.getElementById('fileInput').files[0];
+        if (!file) return alert('Select a PDF file');
+        if (!file.name.toLowerCase().endsWith('.pdf')) return alert('Only PDF files allowed');
+
+        const status = document.getElementById('status');
+        status.textContent = 'Uploading...';
+
+        const fd = new FormData();
+        fd.append('file', file);
+
+        try {
+            const resp = await fetch(`${BACKEND_URL}/multimodal_rag/upload`, {
+                method: 'POST',
+                body: fd
+            });
+
+            if (!resp.ok) {
+                const txt = await resp.text();
+                throw new Error(txt || 'Upload failed');
+            }
+
+            const data = await resp.json();
+            status.textContent = 'Upload successful – redirecting…';
+
+            const qs = new URLSearchParams({
+                filename: data.filename,
+                file_type: 'pdf'
+            });
+            // Redirect to frontend page (served on 8001)
+            window.location.href = `rag_unstructured_multimodal.html?${qs}`;
+        } catch (e) {
+            status.textContent = `Error: ${e.message}`;
+            console.error(e);
+        }
+    }
+</script>
+</body>
+</html> -->

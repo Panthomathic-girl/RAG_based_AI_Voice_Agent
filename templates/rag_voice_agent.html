@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RAG Voice Agent</title>
+    <style>
+        body{font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;max-width:800px;margin:50px auto;padding:20px;background:#f5f5f5}
+        .container{background:#fff;border-radius:10px;padding:30px;box-shadow:0 2px 10px rgba(0,0,0,.1)}
+        h1{color:#333;margin-bottom:20px}
+        .input-group{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:20px}
+        select{padding:10px;border:2px solid #ddd;border-radius:5px;font-size:15px}
+        button{padding:12px 24px;background:#007bff;color:#fff;border:none;border-radius:5px;cursor:pointer;font-size:15px}
+        button:hover{background:#0056b3}
+        button:disabled{background:#ccc;cursor:not-allowed}
+        .response-container{margin-top:20px;padding:20px;background:#f8f9fa;border-radius:5px;min-height:120px;border:1px solid #dee2e6}
+        .streaming-text{color:#333;line-height:1.6;white-space:pre-wrap}
+        .support-message{margin-top:15px;padding:15px;background:#e7f3ff;border-radius:5px;border-left:4px solid #007bff}
+        .options{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+        .option-btn{padding:6px 12px;background:#28a745;color:#fff;border:none;border-radius:5px;cursor:pointer;font-size:13px}
+        .option-btn:hover{background:#218838}
+        .status{margin-top:10px;padding:8px;border-radius:5px;font-weight:bold}
+        .status.streaming{background:#fff3cd;color:#856404}
+        .status.complete{background:#d4edda;color:#155724}
+        .status.error{background:#f8d7da;color:#721c24}
+        audio{margin-top:10px;width:100%}
+    </style>
+</head>
+<body>
+<div class="container">
+    <h1>RAG Voice Agent</h1>
+    <p>Choose STT/LLM/TTS, press <strong>Start</strong>, speak, then <strong>Stop</strong>. The assistant will answer using the uploaded document.</p>
+
+    <div class="input-group">
+        <select id="sttSelect"><option value="local">Local Whisper</option><option value="groq">Groq Whisper</option></select>
+        <select id="llmSelect"><option value="gemini">Gemini</option><option value="groq">Groq</option></select>
+        <select id="ttsSelect">
+            <option value="gtts">gTTS</option>
+            <option value="coqui">Coqui</option>
+            <option value="kokoro">Kokoro</option>
+            <option value="edge">Edge TTS</option>
+        </select>
+        <button id="startBtn" onclick="startConversation()">Start</button>
+        <button id="stopBtn" onclick="stopConversation()" disabled>Stop</button>
+    </div>
+
+    <div class="response-container">
+        <div id="response" class="streaming-text"></div>
+        <audio id="audioPlayer" controls></audio>
+        <div id="supportMessage"></div>
+    </div>
+    <div id="status" class="status"></div>
+</div>
+
+<script>
+/* ---------- 1. URL params ---------- */
+const params = new URLSearchParams(location.search);
+const filename   = params.get('filename')   || '';
+const source     = params.get('source')     || '';
+const file_type  = params.get('file_type')  || '';
+const baseUrl = file_type === 'pdf' ? '/multimodal_rag/process' : '/tabular_rag/process';
+
+/* ---------- 2. Voice handling (same as original) ---------- */
+let isRecording = false, mediaRecorder, audioChunks = [], stream, audioContext, analyser;
+let silenceStart = null, recordingStartTime;
+const SILENCE_THRESHOLD = 0.01, SILENCE_DURATION = 1500, MIN_RECORDING = 1000;
+let assistantSpeaking = false;
+
+function setStatus(msg, type){ const el=document.getElementById('status'); el.textContent=msg; el.className=`status ${type}`; }
+
+async function startConversation(){
+    try{
+        setStatus('Starting…','streaming');
+        document.getElementById('startBtn').disabled=true;
+        document.getElementById('stopBtn').disabled=false;
+
+        stream = await navigator.mediaDevices.getUserMedia({audio:true});
+        mediaRecorder = new MediaRecorder(stream,{mimeType:'audio/webm'});
+
+        mediaRecorder.ondataavailable = e=> e.data.size && audioChunks.push(e.data);
+        mediaRecorder.onstop = processAudio;
+
+        audioContext = new (window.AudioContext||window.webkitAudioContext)();
+        const src = audioContext.createMediaStreamSource(stream);
+        analyser = audioContext.createAnalyser(); analyser.fftSize=2048;
+        src.connect(analyser);
+
+        mediaRecorder.start();
+        isRecording=true; recordingStartTime=Date.now();
+        setStatus('Recording… speak now','streaming');
+        checkSilence();
+    }catch(e){ setStatus(`Start error: ${e.message}`,'error'); }
+}
+
+/* ---------- 3. Silence detection ---------- */
+function checkSilence(){
+    const buf = analyser.fftSize;
+    const data = new Float32Array(buf);
+    analyser.getFloatTimeDomainData(data);
+    let rms=0; for(let i=0;i<buf;i++) rms+=data[i]*data[i];
+    rms = Math.sqrt(rms/buf);
+
+    if(rms < SILENCE_THRESHOLD){
+        if(!silenceStart) silenceStart=Date.now();
+        else if(Date.now()-silenceStart > SILENCE_DURATION && Date.now()-recordingStartTime > MIN_RECORDING){
+            mediaRecorder.stop(); silenceStart=null; return;
+        }
+    }else silenceStart=null;
+
+    if(isRecording && !assistantSpeaking) requestAnimationFrame(checkSilence);
+}
+
+/* ---------- 4. Send audio to backend ---------- */
+async function processAudio(){
+    if(!audioChunks.length) return;
+    setStatus('Processing…','streaming');
+    const blob = new Blob(audioChunks,{type:'audio/webm'}); audioChunks=[];
+    const fd = new FormData(); fd.append('file',blob,'rec.webm');
+
+    const stt = document.getElementById('sttSelect').value;
+    const llm = document.getElementById('llmSelect').value;
+    const tts = document.getElementById('ttsSelect').value;
+    const url = `${baseUrl}?stt_mode=${stt}&llm_mode=${llm}&tts_mode=${tts}&filename=${encodeURIComponent(filename)}&source=${source}`;
+
+    try{
+        const resp = await fetch(url,{method:'POST',body:fd});
+        if(!resp.ok) throw new Error(await resp.text());
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer='', audioHex='', fullText='';
+
+        while(true){
+            const {done,value}=await reader.read();
+            if(done) break;
+            buffer += decoder.decode(value,{stream:true});
+
+            let nl;
+            while((nl=buffer.indexOf('\n\n'))>=0){
+                const line = buffer.slice(0,nl).trim(); buffer=buffer.slice(nl+2);
+                if(!line.startsWith('data:')) continue;
+                const json = line.slice(5);
+                try{
+                    const d = JSON.parse(json);
+                    if(d.type==='transcription'){
+                        fullText = `User: ${d.text}\n`;
+                        document.getElementById('response').textContent = fullText;
+                    }else if(d.chunk){
+                        fullText += d.chunk;
+                        document.getElementById('response').textContent = fullText;
+                    }else if(d.type==='audio_chunk'){
+                        audioHex += d.data;
+                    }else if(d.type==='audio_done'){
+                        if(audioHex){
+                            const bytes = Uint8Array.from(atob(audioHex).split('').map(c=>c.charCodeAt(0)));
+                            const blobAudio = new Blob([bytes],{type:'audio/mpeg'});
+                            const urlAudio = URL.createObjectURL(blobAudio);
+                            const player = document.getElementById('audioPlayer');
+                            player.src = urlAudio; assistantSpeaking=true;
+                            player.play().catch(e=>console.error(e));
+                            player.onended = ()=>{assistantSpeaking=false; if(isRecording) resumeRecording();};
+                        }
+                    }else if(d.supportMessage){
+                        displaySupportMessage(d.supportMessage);
+                    }else if(d.type==='error'){
+                        setStatus(`Error: ${d.message}`,'error');
+                    }
+                }catch(e){console.error('JSON parse',e);}
+            }
+        }
+        setStatus('Complete','complete');
+    }catch(e){
+        setStatus(`Error: ${e.message}`,'error');
+        console.error(e);
+    }
+}
+
+/* ---------- 5. Resume after assistant finishes ---------- */
+function resumeRecording(){
+    if(!isRecording || assistantSpeaking) return;
+    try{
+        mediaRecorder.start(); recordingStartTime=Date.now();
+        setStatus('Resumed recording','streaming');
+        setTimeout(()=>{requestAnimationFrame(checkSilence);},500);
+    }catch(e){setStatus(`Resume error: ${e.message}`,'error');}
+}
+
+/* ---------- 6. Stop everything ---------- */
+function stopConversation(){
+    isRecording=false;
+    if(mediaRecorder && mediaRecorder.state!=='inactive') mediaRecorder.stop();
+    if(stream) stream.getTracks().forEach(t=>t.stop());
+    if(audioContext) audioContext.close();
+    document.getElementById('startBtn').disabled=false;
+    document.getElementById('stopBtn').disabled=true;
+    setStatus('Stopped','complete');
+}
+
+/* ---------- 7. Support-message UI (same as text chatbots) ---------- */
+function displaySupportMessage(msg){
+    const div = document.getElementById('supportMessage');
+    let html = '<div class="support-message">';
+    if(msg.label) html += `<p><strong>${msg.label}</strong></p>`;
+    if(msg.options && msg.options.length){
+        html += '<div class="options">';
+        msg.options.forEach(o=> html += `<button class="option-btn" onclick="alert('You selected: ${o}')">${o}</button>`);
+        html += '</div>';
+    }
+    html += '</div>';
+    div.innerHTML = html;
+}
+</script>
+</body>
+</html>

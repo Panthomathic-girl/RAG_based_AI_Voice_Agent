@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Voice Agent Chat</title>
+    <style>
+        body{font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;max-width:800px;margin:50px auto;padding:20px;background:#f5f5f5}
+        .container{background:white;border-radius:10px;padding:30px;box-shadow:0 2px 10px rgba(0,0,0,.1)}
+        h1{color:#333;margin-bottom:20px}
+        .input-group{margin-bottom:20px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+        select{padding:12px;border:2px solid #ddd;border-radius:5px;font-size:16px;width:150px}
+        button{padding:12px 30px;background:#007bff;color:#fff;border:none;border-radius:5px;cursor:pointer;font-size:16px}
+        button:hover{background:#0056b3}
+        button:disabled{background:#ccc;cursor:not-allowed}
+        .response-container{margin-top:20px;padding:20px;background:#f8f9fa;border-radius:5px;min-height:100px;border:1px solid #dee2e6}
+        .streaming-text{color:#333;line-height:1.6;white-space:pre-wrap}
+        .support-message{margin-top:15px;padding:15px;background:#e7f3ff;border-radius:5px;border-left:4px solid #007bff}
+        .options{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px}
+        .option-btn{padding:8px 16px;background:#28a745;color:#fff;border:none;border-radius:5px;cursor:pointer;font-size:14px}
+        .option-btn:hover{background:#218838}
+        .status{margin-top:10px;padding:10px;border-radius:5px;font-weight:bold}
+        .status.streaming{background:#fff3cd;color:#856404}
+        .status.complete{background:#d4edda;color:#155724}
+        .status.error{background:#f8d7da;color:#721c24}
+        audio{margin-top:10px;width:100%}
+        #query, #response, #ttfc {margin-bottom: 10px;}
+    </style>
+</head>
+<body>
+<div class="container">
+    <h1>Voice Agent Chat</h1>
+    <p>Select STT, LLM, and TTS modes, then press <strong>Start</strong> and speak. Press <strong>Stop</strong> to end. Speak and pause – the assistant will respond automatically.</p>
+
+    <div class="input-group">
+        <select id="sttSelect">
+            <option value="local">Local Whisper (Offline)</option>
+            <option value="groq">Groq Whisper (Online)</option>
+        </select>
+        <select id="llmSelect">
+            <option value="gemini">Gemini (Google)</option>
+            <option value="groq">Groq (Llama3)</option>
+        </select>
+        <select id="ttsSelect">
+            <option value="gtts">gTTS (Simple)</option>
+            <option value="coqui">Coqui (Voice Cloning)</option>
+            <option value="kokoro">Kokoro (Realistic)</option>
+            <option value="edge">Edge TTS (Microsoft)</option>
+        </select>
+        <button id="startBtn" onclick="startConversation()">Start</button>
+        <button id="endBtn" onclick="stopConversation()" disabled>Stop</button>
+    </div>
+
+    <div class="status" id="status" style="display:none;"></div>
+
+    <div class="response-container">
+        <div id="query"><strong>Query asked:</strong> </div>
+        <div id="response"><strong>Response:</strong> </div>
+        <div id="ttfc"><strong>TTFC:</strong> </div>
+        <div id="supportMessage"></div>
+        <audio id="audioPlayer" controls></audio>
+    </div>
+</div>
+
+<script>
+    const API_BASE = 'http://127.0.0.1:8000/voice_agent';
+    let mediaRecorder, audioChunks = [], stream, audioContext, analyser, silenceStart, recordingStartTime;
+    const SILENCE_THRESHOLD = -50; // Adjusted for better silence detection (more sensitive to quiet)
+    const SILENCE_DURATION = 2500; // Increased to 2.5s to avoid premature triggers
+    const MIN_RECORDING_DURATION = 1500; // Increased to 1.5s to prevent immediate processing
+    const TIMESLICE = 100;
+    let isRecording = false, assistantIsSpeaking = false;
+
+    function setStatus(msg, type) {
+        const el = document.getElementById('status');
+        el.textContent = msg;
+        el.className = 'status ' + type;
+        el.style.display = 'block';
+    }
+
+    /* --------------------------------------------------------------
+       1. REQUEST MICROPHONE PERMISSION (user gesture required)
+       -------------------------------------------------------------- */
+    async function requestMicPermission() {
+        try {
+            const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+            s.getTracks().forEach(t => t.stop());               // release immediately
+            setStatus('Microphone permission granted', 'complete');
+            return true;
+        } catch (e) {
+            setStatus('Microphone permission denied – click “Start” and allow the mic.', 'error');
+            console.error(e);
+            return false;
+        }
+    }
+
+    /* --------------------------------------------------------------
+       2. START CONVERSATION
+       -------------------------------------------------------------- */
+    async function startConversation() {
+        const sttMode = document.getElementById('sttSelect').value;
+        const llmMode = document.getElementById('llmSelect').value;
+        const ttsMode = document.getElementById('ttsSelect').value;
+
+        // ---- UI reset ------------------------------------------------
+        document.getElementById('startBtn').disabled = true;
+        document.getElementById('endBtn').disabled = false;
+        document.getElementById('query').innerHTML = '<strong>Query asked:</strong> ';
+        document.getElementById('response').innerHTML = '<strong>Response:</strong> ';
+        document.getElementById('ttfc').innerHTML = '<strong>TTFC:</strong> ';
+        document.getElementById('supportMessage').innerHTML = '';
+        document.getElementById('audioPlayer').src = '';
+        document.getElementById('status').style.display = 'none'; // Hide status on start
+
+        // ---- Ask permission (only once) ------------------------------
+        if (!(await requestMicPermission())) {
+            document.getElementById('startBtn').disabled = false;
+            return;
+        }
+
+        isRecording = true;
+        resumeRecording(sttMode, llmMode, ttsMode);
+    }
+
+    /* --------------------------------------------------------------
+       3. PROCESS QUERY (silence detected → send audio) - FIXED v3
+       -------------------------------------------------------------- */
+    async function processQuery(sttMode, llmMode, ttsMode) {
+        if (!isRecording || audioChunks.length === 0) return;
+        setStatus('Processing...', 'streaming');
+        mediaRecorder.stop();
+        await new Promise(resolve => setTimeout(resolve, 100)); // Ensure data available
+        const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+        const formData = new FormData();
+        formData.append('file', audioBlob, 'audio.webm');
+        formData.append('stt_mode', sttMode);
+        formData.append('tts_mode', ttsMode);
+        formData.append('llm_mode', llmMode);
+        try {
+            const response = await fetch(`${API_BASE}/voice-stream`, {
+                method: 'POST',
+                body: formData
+            });
+            if (!response.ok) throw new Error('API error');
+            const reader = response.body.getReader();
+            let audioChunksReceived = [];
+            let fullText = '';
+            let ttfcDisplayed = false;
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                const chunk = new TextDecoder().decode(value);
+                const lines = chunk.split('\n\n');
+                for (let line of lines) {
+                    if (!line.startsWith('data: ')) continue;
+                    line = line.slice(6);
+                    try {
+                        const data = JSON.parse(line);
+                        if (data.type === 'transcription') {
+                            document.getElementById('query').innerHTML = `<strong>Query asked:</strong> ${data.text}`;
+                        } else if (data.type === 'text_chunk') {
+                            fullText += data.chunk;
+                            document.getElementById('response').innerHTML = `<strong>Response:</strong> ${fullText}`;
+                            if (data.ttfc && !ttfcDisplayed) {
+                                document.getElementById('ttfc').innerHTML = `<strong>TTFC:</strong> ${data.ttfc.toFixed(2)}s`;
+                                ttfcDisplayed = true;
+                            }
+                        } else if (data.type === 'no_speech') {
+                            setStatus('No speech detected. Speak again.', 'error');
+                            if (isRecording) resumeRecording(sttMode, llmMode, ttsMode);
+                        } else if (data.type === 'audio_chunk') {
+                            audioChunksReceived.push(hexToBytes(data.data));
+                            if (data.index === data.total - 1) {
+                                const audioBlob = new Blob(audioChunksReceived, { type: 'audio/mp3' });
+                                const url = URL.createObjectURL(audioBlob);
+                                const player = document.getElementById('audioPlayer');
+                                player.src = url;
+                                player.play();
+                                assistantIsSpeaking = true;
+                                player.onended = () => {
+                                    assistantIsSpeaking = false;
+                                    if (isRecording) resumeRecording(sttMode, llmMode, ttsMode);
+                                };
+                                setStatus('Speaking...', 'complete');
+                            }
+                        } else if (data.type === 'audio_done' || data.type === 'audio') {
+                            // Legacy fallback for old backend
+                            if (audioChunksReceived.length === 0 && data.data) {
+                                const audioBlob = new Blob([hexToBytes(data.data)], { type: 'audio/mp3' });
+                                const url = URL.createObjectURL(audioBlob);
+                                const player = document.getElementById('audioPlayer');
+                                player.src = url;
+                                player.play();
+                                assistantIsSpeaking = true;
+                                player.onended = () => {
+                                    assistantIsSpeaking = false;
+                                    if (isRecording) resumeRecording(sttMode, llmMode, ttsMode);
+                                };
+                            }
+                        } else if (data.supportMessage) {
+                            displaySupportMessage(data.supportMessage);
+                        } else if (data.type === 'error') {
+                            setStatus('Error: ' + data.message, 'error');
+                        }
+                    } catch (e) {
+                        console.error('Parse error:', e, line);
+                    }
+                }
+            }
+
+            // Final fallback resume
+            if (isRecording && !assistantIsSpeaking) {
+                setTimeout(() => resumeRecording(sttMode, llmMode, ttsMode), 500);
+            }
+
+        } catch (e) {
+            setStatus('Network error, retrying...', 'error');
+            console.error(e);
+            setTimeout(() => resumeRecording(sttMode, llmMode, ttsMode), 1000);
+        }
+    }
+
+    /* --------------------------------------------------------------
+       4. RESUME RECORDING AFTER RESPONSE
+       -------------------------------------------------------------- */
+    async function resumeRecording(sttMode, llmMode, ttsMode) {
+        if (!isRecording) return;
+        try {
+            // Full cleanup before resume
+            if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+                mediaRecorder.stop();
+                mediaRecorder = null;
+            }
+            if (stream) {
+                stream.getTracks().forEach(t => t.stop());
+                stream = null;
+            }
+            if (audioContext && audioContext.state !== 'closed') {
+                await audioContext.close();
+                audioContext = null;
+            }
+            analyser = null;
+            silenceStart = null;
+            audioChunks = [];
+
+            // Reinitialize
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            analyser = audioContext.createAnalyser();
+            analyser.fftSize = 2048;
+            audioContext.createMediaStreamSource(stream).connect(analyser);
+            const dataArray = new Float32Array(analyser.fftSize);
+
+            mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm;codecs=opus' });
+            mediaRecorder.ondataavailable = e => { if (e.data.size > 0) audioChunks.push(e.data); };
+            mediaRecorder.start(TIMESLICE);
+            recordingStartTime = Date.now();
+            setStatus('Recording…', 'streaming');
+
+            // Add grace period: delay silence check for 1s
+            setTimeout(() => {
+                function checkSilence() {
+                    if (!isRecording || assistantIsSpeaking) return;
+                    analyser.getFloatTimeDomainData(dataArray);
+                    let sum = 0;
+                    for (let i = 0; i < dataArray.length; i++) sum += dataArray[i] * dataArray[i];
+                    const rms = Math.sqrt(sum / dataArray.length);
+                    const db = 20 * Math.log10(rms + Number.EPSILON);
+                    if (db < SILENCE_THRESHOLD) {
+                        if (!silenceStart) silenceStart = Date.now();
+                        else if (Date.now() - silenceStart > SILENCE_DURATION &&
+                                 Date.now() - recordingStartTime > MIN_RECORDING_DURATION) {
+                            processQuery(sttMode, llmMode, ttsMode);
+                            return;
+                        }
+                    } else silenceStart = null;
+                    requestAnimationFrame(checkSilence);
+                }
+                requestAnimationFrame(checkSilence);
+            }, 1000); // 1s grace
+        } catch (e) {
+            setStatus(`Resume failed: ${e.message}`, 'error');
+            document.getElementById('startBtn').disabled = false;
+            document.getElementById('endBtn').disabled = true;
+            isRecording = false;
+        }
+    }
+
+    /* --------------------------------------------------------------
+       5. STOP CONVERSATION
+       -------------------------------------------------------------- */
+    function stopConversation() {
+        isRecording = false;
+        if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+            mediaRecorder.stop();
+            mediaRecorder = null;
+        }
+        if (stream) {
+            stream.getTracks().forEach(t => t.stop());
+            stream = null;
+        }
+        if (audioContext && audioContext.state !== 'closed') {
+            audioContext.close().then(() => {
+                audioContext = null;
+            }).catch(e => console.error('Audio context close error:', e));
+        }
+        analyser = null;
+        silenceStart = null;
+        audioChunks = [];
+        assistantIsSpeaking = false;
+        document.getElementById('audioPlayer').pause();
+        document.getElementById('audioPlayer').src = '';
+        document.getElementById('startBtn').disabled = false;
+        document.getElementById('endBtn').disabled = true;
+        setStatus('Conversation stopped. Ready to start again.', 'complete');
+    }
+
+    function displaySupportMessage(msg) {
+        const div = document.getElementById('supportMessage');
+        let html = '<div class="support-message">';
+        if (msg.label) html += `<p><strong>${msg.label}</strong></p>`;
+        if (msg.options && msg.options.length) {
+            html += '<div class="options">';
+            msg.options.forEach(o => html += `<button class="option-btn" onclick="alert('Option: ${o}')">${o}</button>`);
+            html += '</div>';
+        }
+        html += '</div>';
+        div.innerHTML = html;
+    }
+
+    function hexToBytes(hex) {
+        const bytes = [];
+        for (let i = 0; i < hex.length; i += 2) bytes.push(parseInt(hex.substr(i, 2), 16));
+        return new Uint8Array(bytes);
+    }
+</script>
+</body>
+</html>
+
+
+
+
+
+
+
+
+<!-- <!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Voice Agent Chat</title>
+    <style>
+        body{font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;max-width:800px;margin:50px auto;padding:20px;background:#f5f5f5}
+        .container{background:white;border-radius:10px;padding:30px;box-shadow:0 2px 10px rgba(0,0,0,.1)}
+        h1{color:#333;margin-bottom:20px}
+        .input-group{margin-bottom:20px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+        select{padding:12px;border:2px solid #ddd;border-radius:5px;font-size:16px;width:150px}
+        button{padding:12px 30px;background:#007bff;color:#fff;border:none;border-radius:5px;cursor:pointer;font-size:16px}
+        button:hover{background:#0056b3}
+        button:disabled{background:#ccc;cursor:not-allowed}
+        .response-container{margin-top:20px;padding:20px;background:#f8f9fa;border-radius:5px;min-height:100px;border:1px solid #dee2e6}
+        .streaming-text{color:#333;line-height:1.6;white-space:pre-wrap}
+        .support-message{margin-top:15px;padding:15px;background:#e7f3ff;border-radius:5px;border-left:4px solid #007bff}
+        .options{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px}
+        .option-btn{padding:8px 16px;background:#28a745;color:#fff;border:none;border-radius:5px;cursor:pointer;font-size:14px}
+        .option-btn:hover{background:#218838}
+        .status{margin-top:10px;padding:10px;border-radius:5px;font-weight:bold}
+        .status.streaming{background:#fff3cd;color:#856404}
+        .status.complete{background:#d4edda;color:#155724}
+        .status.error{background:#f8d7da;color:#721c24}
+        audio{margin-top:10px;width:100%}
+        #query, #response, #ttfc {margin-bottom: 10px;}
+    </style>
+</head>
+<body>
+<div class="container">
+    <h1>Voice Agent Chat</h1>
+    <p>Select STT, LLM, and TTS modes, then press <strong>Start</strong> and speak. Press <strong>Stop</strong> to end. Speak and pause – the assistant will respond automatically.</p>
+
+    <div class="input-group">
+        <select id="sttSelect">
+            <option value="local">Local Whisper (Offline)</option>
+            <option value="groq">Groq Whisper (Online)</option>
+        </select>
+        <select id="llmSelect">
+            <option value="gemini">Gemini (Google)</option>
+            <option value="groq">Groq (Llama3)</option>
+        </select>
+        <select id="ttsSelect">
+            <option value="gtts">gTTS (Simple)</option>
+            <option value="coqui">Coqui (Voice Cloning)</option>
+            <option value="kokoro">Kokoro (Realistic)</option>
+            <option value="edge">Edge TTS (Microsoft)</option>
+        </select>
+        <button id="startBtn" onclick="startConversation()">Start</button>
+        <button id="endBtn" onclick="stopConversation()" disabled>Stop</button>
+    </div>
+
+    <div class="status" id="status" style="display:none;"></div>
+
+    <div class="response-container">
+        <div id="query"><strong>Query asked:</strong> </div>
+        <div id="response"><strong>Response:</strong> </div>
+        <div id="ttfc"><strong>TTFC:</strong> </div>
+        <div id="supportMessage"></div>
+        <audio id="audioPlayer" controls></audio>
+    </div>
+</div>
+
+<script>
+    const API_BASE = 'http://127.0.0.1:8000/voice_agent';
+    let mediaRecorder, audioChunks = [], stream, audioContext, analyser, silenceStart, recordingStartTime;
+    const SILENCE_THRESHOLD = -50; // Adjusted for better silence detection (more sensitive to quiet)
+    const SILENCE_DURATION = 2500; // Increased to 2.5s to avoid premature triggers
+    const MIN_RECORDING_DURATION = 1500; // Increased to 1.5s to prevent immediate processing
+    const TIMESLICE = 100;
+    let isRecording = false, assistantIsSpeaking = false;
+
+    function setStatus(msg, type) {
+        const el = document.getElementById('status');
+        el.textContent = msg;
+        el.className = 'status ' + type;
+        el.style.display = 'block';
+    }
+
+    /* --------------------------------------------------------------
+       1. REQUEST MICROPHONE PERMISSION (user gesture required)
+       -------------------------------------------------------------- */
+    async function requestMicPermission() {
+        try {
+            const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+            s.getTracks().forEach(t => t.stop());               // release immediately
+            setStatus('Microphone permission granted', 'complete');
+            return true;
+        } catch (e) {
+            setStatus('Microphone permission denied – click “Start” and allow the mic.', 'error');
+            console.error(e);
+            return false;
+        }
+    }
+
+    /* --------------------------------------------------------------
+       2. START CONVERSATION
+       -------------------------------------------------------------- */
+    async function startConversation() {
+        const sttMode = document.getElementById('sttSelect').value;
+        const llmMode = document.getElementById('llmSelect').value;
+        const ttsMode = document.getElementById('ttsSelect').value;
+
+        // ---- UI reset ------------------------------------------------
+        document.getElementById('startBtn').disabled = true;
+        document.getElementById('endBtn').disabled = false;
+        document.getElementById('query').innerHTML = '<strong>Query asked:</strong> ';
+        document.getElementById('response').innerHTML = '<strong>Response:</strong> ';
+        document.getElementById('ttfc').innerHTML = '<strong>TTFC:</strong> ';
+        document.getElementById('supportMessage').innerHTML = '';
+        document.getElementById('audioPlayer').src = '';
+
+        // ---- Ask permission (only once) ------------------------------
+        if (!(await requestMicPermission())) {
+            document.getElementById('startBtn').disabled = false;
+            return;
+        }
+
+        isRecording = true;
+        resumeRecording(sttMode, llmMode, ttsMode);
+    }
+
+    /* --------------------------------------------------------------
+       3. PROCESS QUERY (silence detected → send audio) - FIXED v3
+       -------------------------------------------------------------- */
+    async function processQuery(sttMode, llmMode, ttsMode) {
+        if (!isRecording || assistantIsSpeaking) return;
+        if (mediaRecorder) mediaRecorder.stop();
+        setStatus('Processing...', 'streaming');
+
+        try {
+            const audioBlob = new Blob(audioChunks, { type: 'audio/webm;codecs=opus' });
+            if (audioBlob.size < 1000) { // Increased threshold
+                setStatus('Too quiet, listening again...', 'streaming');
+                resumeRecording(sttMode, llmMode, ttsMode);
+                return;
+            }
+
+            const formData = new FormData();
+            formData.append('file', audioBlob, 'audio.webm');
+            formData.append('stt_mode', sttMode);
+            formData.append('tts_mode', ttsMode);
+            formData.append('llm_mode', llmMode);
+
+            const response = await fetch(`${API_BASE}/voice-stream`, {
+                method: 'POST',
+                body: formData
+            });
+
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            let audioChunksReceived = [];
+            let totalAudioChunks = 0;
+            let receivedChunks = 0;
+            let firstTTFC = null;
+
+            document.getElementById('response').innerHTML = '<strong>Response:</strong> ';
+
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+
+                buffer += decoder.decode(value, { stream: true });
+                let lines = buffer.split('\n\n');
+                buffer = lines.pop(); // incomplete chunk
+
+                for (let line of lines) {
+                    if (!line.trim() || !line.startsWith('data: ')) continue;
+                    try {
+                        const jsonStr = line.slice(6);
+                        const data = JSON.parse(jsonStr);
+
+                        if (data.type === 'transcription') {
+                            document.getElementById('query').innerHTML = `<strong>Query asked:</strong> ${data.text}`;
+                        }
+                        else if (data.type === 'no_speech') {
+                            setStatus('No speech detected, listening again...', 'streaming');
+                            resumeRecording(sttMode, llmMode, ttsMode);
+                            return;
+                        }
+                        else if (data.type === 'text_chunk') {
+                            document.getElementById('response').innerHTML += data.chunk;
+                            if (data.ttfc !== null && !firstTTFC) {
+                                firstTTFC = Date.now();
+                                const clientTTFC = firstTTFC - recordingStartTime;
+                                document.getElementById('ttfc').innerHTML = 
+                                    `<strong>TTFC:</strong> ${clientTTFC} ms (server ${(data.ttfc*1000).toFixed(0)} ms)`;
+                            }
+                        }
+                        else if (data.type === 'audio_chunk') {
+                            totalAudioChunks = data.total;
+                            audioChunksReceived[data.index] = hexToBytes(data.data);
+                            receivedChunks++;
+
+                            // Play as soon as we have all chunks
+                            if (receivedChunks === totalAudioChunks) {
+                                const fullAudioBlob = new Blob(audioChunksReceived, { type: 'audio/mp3' });
+                                const url = URL.createObjectURL(fullAudioBlob);
+                                const player = document.getElementById('audioPlayer');
+                                player.src = url;
+                                player.play().catch(e => console.warn("Play failed:", e));
+                                assistantIsSpeaking = true;
+                                player.onended = () => {
+                                    assistantIsSpeaking = false;
+                                    if (isRecording) resumeRecording(sttMode, llmMode, ttsMode);
+                                };
+                                setStatus('Speaking...', 'complete');
+                            }
+                        }
+                        else if (data.type === 'audio_done' || data.type === 'audio') {
+                            // Legacy fallback for old backend
+                            if (audioChunksReceived.length === 0 && data.data) {
+                                const audioBlob = new Blob([hexToBytes(data.data)], { type: 'audio/mp3' });
+                                const url = URL.createObjectURL(audioBlob);
+                                const player = document.getElementById('audioPlayer');
+                                player.src = url;
+                                player.play();
+                                assistantIsSpeaking = true;
+                                player.onended = () => {
+                                    assistantIsSpeaking = false;
+                                    if (isRecording) resumeRecording(sttMode, llmMode, ttsMode);
+                                };
+                            }
+                        }
+                        else if (data.supportMessage) {
+                            displaySupportMessage(data.supportMessage);
+                        }
+                        else if (data.type === 'error') {
+                            setStatus('Error: ' + data.message, 'error');
+                        }
+                    } catch (e) {
+                        console.error('Parse error:', e, line);
+                    }
+                }
+            }
+
+            // Final fallback resume
+            if (isRecording && !assistantIsSpeaking) {
+                setTimeout(() => resumeRecording(sttMode, llmMode, ttsMode), 500);
+            }
+
+        } catch (e) {
+            setStatus('Network error, retrying...', 'error');
+            console.error(e);
+            setTimeout(() => resumeRecording(sttMode, llmMode, ttsMode), 1000);
+        }
+    }
+
+    /* --------------------------------------------------------------
+       4. RESUME RECORDING AFTER RESPONSE
+       -------------------------------------------------------------- */
+    async function resumeRecording(sttMode, llmMode, ttsMode) {
+        if (!isRecording) return;
+        try {
+            if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+            if (stream) stream.getTracks().forEach(t => t.stop());
+            if (audioContext && audioContext.state !== 'closed') await audioContext.close();
+
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            analyser = audioContext.createAnalyser(); analyser.fftSize = 2048;
+            audioContext.createMediaStreamSource(stream).connect(analyser);
+            const dataArray = new Float32Array(analyser.fftSize);
+
+            audioChunks = [];
+            mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm;codecs=opus' });
+            mediaRecorder.ondataavailable = e => { if (e.data.size > 0) audioChunks.push(e.data); };
+            mediaRecorder.start(TIMESLICE);
+            recordingStartTime = Date.now();
+            setStatus('Recording…', 'streaming');
+            silenceStart = null; // Reset silence
+
+            // Add grace period: delay silence check for 1s
+            setTimeout(() => {
+                function checkSilence() {
+                    if (!isRecording || assistantIsSpeaking) return;
+                    analyser.getFloatTimeDomainData(dataArray);
+                    let sum = 0;
+                    for (let i = 0; i < dataArray.length; i++) sum += dataArray[i] * dataArray[i];
+                    const rms = Math.sqrt(sum / dataArray.length);
+                    const db = 20 * Math.log10(rms + Number.EPSILON);
+                    if (db < SILENCE_THRESHOLD) {
+                        if (!silenceStart) silenceStart = Date.now();
+                        else if (Date.now() - silenceStart > SILENCE_DURATION &&
+                                 Date.now() - recordingStartTime > MIN_RECORDING_DURATION) {
+                            processQuery(sttMode, llmMode, ttsMode);
+                            return;
+                        }
+                    } else silenceStart = null;
+                    requestAnimationFrame(checkSilence);
+                }
+                requestAnimationFrame(checkSilence);
+            }, 1000); // 1s grace
+        } catch (e) {
+            setStatus(`Resume failed: ${e.message}`, 'error');
+            document.getElementById('startBtn').disabled = false;
+            document.getElementById('endBtn').disabled = true;
+            isRecording = false;
+        }
+    }
+
+    /* --------------------------------------------------------------
+       5. STOP CONVERSATION
+       -------------------------------------------------------------- */
+    function stopConversation() {
+        isRecording = false;
+        if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+        if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+        if (audioContext && audioContext.state !== 'closed') audioContext.close();
+        mediaRecorder = null; audioChunks = []; assistantIsSpeaking = false;
+        document.getElementById('startBtn').disabled = false;
+        document.getElementById('endBtn').disabled = true;
+        setStatus('Conversation stopped', 'complete');
+    }
+
+    function displaySupportMessage(msg) {
+        const div = document.getElementById('supportMessage');
+        let html = '<div class="support-message">';
+        if (msg.label) html += `<p><strong>${msg.label}</strong></p>`;
+        if (msg.options && msg.options.length) {
+            html += '<div class="options">';
+            msg.options.forEach(o => html += `<button class="option-btn" onclick="alert('Option: ${o}')">${o}</button>`);
+            html += '</div>';
+        }
+        html += '</div>';
+        div.innerHTML = html;
+    }
+
+    function hexToBytes(hex) {
+        const bytes = [];
+        for (let i = 0; i < hex.length; i += 2) bytes.push(parseInt(hex.substr(i, 2), 16));
+        return new Uint8Array(bytes);
+    }
+</script>
+</body>
+</html> -->

@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Select Voice Agent Type</title>
+    <style>
+        body { font-family: Arial; text-align: center; margin-top: 100px; }
+        button { padding: 10px 20px; margin: 10px; font-size: 18px; }
+    </style>
+</head>
+<body>
+    <h1>Select Voice Agent Type</h1>
+    <button onclick="chooseNonRAG()">AI Voice Agent (Non-RAG)</button>
+    <button onclick="chooseRAG()">RAG AI Voice Agent</button>
+
+    <div id="nonRAGOptions" style="display: none;">
+        <h2>Choose Language</h2>
+        <button onclick="loadEnglish()">English</button>
+        <button onclick="loadHindi()">Hindi</button>
+    </div>
+
+    <script>
+        function chooseNonRAG() {
+            document.getElementById('nonRAGOptions').style.display = 'block';
+        }
+        function chooseRAG() {
+            window.location.href = 'upload.html';
+        }
+        function loadEnglish() {
+            window.location.href = 'english_voice_agent.html';
+        }
+        function loadHindi() {
+            window.location.href = 'hindi_voice_agent.html';
+        }
+    </script>
+</body>
+</html>
